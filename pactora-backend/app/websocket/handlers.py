@@ -99,6 +99,13 @@ async def meeting_ws_handler(websocket: WebSocket, meeting_id: str):
             "timestamp": datetime.utcnow().isoformat(),
         })
 
+        from app.services.participant_service import get_meeting_participants_summary
+        part_summary = await get_meeting_participants_summary(meeting_uuid, db)
+        await manager.send_personal(websocket, {
+            "type": "participants_updated",
+            **part_summary,
+        })
+
         if is_reconnect:
             # Fetch and send missed segments
             missed = await get_missed_segments(meeting_uuid, last_sequence, db)

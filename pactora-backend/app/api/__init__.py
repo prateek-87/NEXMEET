@@ -417,10 +417,13 @@ async def get_segment_audio(
     if audio_bytes is None:
         text_for_tts = (seg.translations or {}).get(target_lang)
         if not text_for_tts:
-            tr = await translate_segment_text(seg.source_text, seg.source_language, target_lang)
-            if tr["translation_status"] != "completed" or not tr["translated_text"]:
-                raise HTTPException(status_code=502, detail=tr.get("error") or "Translation unavailable")
-            text_for_tts = tr["translated_text"]
+            if normalize_lang_code(seg.source_language) == target_lang:
+                text_for_tts = seg.source_text
+            else:
+                tr = await translate_segment_text(seg.source_text, seg.source_language, target_lang)
+                if tr["translation_status"] != "completed" or not tr["translated_text"]:
+                    raise HTTPException(status_code=502, detail=tr.get("error") or "Translation unavailable")
+                text_for_tts = tr["translated_text"]
         synth = await synthesize_translated_audio(text_for_tts, target_lang, str(segment_id), str(meeting_id))
         if not synth.get("ok"):
             raise HTTPException(status_code=502, detail=synth.get("error") or "ElevenLabs TTS failed")
@@ -465,7 +468,12 @@ async def request_agent_join(
 
     # Dispatch via provider connector
     from app.services.provider_service import dispatch_cloud_bot
-    dispatch_result = await dispatch_cloud_bot(str(meeting_id), meeting.meeting_url, meeting.provider)
+    dispatch_result = await dispatch_cloud_bot(
+        str(meeting_id),
+        meeting.meeting_url,
+        meeting.provider,
+        transcription_language=meeting.transcription_language or meeting.source_language or "auto",
+    )
 
     if dispatch_result["mode"] == "mock":
         import asyncio
@@ -506,6 +514,29 @@ async def request_agent_join(
     meeting.failure_reason = dispatch_result.get("message")
     agent_res = await db.execute(select(AgentSession).where(AgentSession.meeting_id == meeting_id))
     agent = agent_res.scalar_one_or_none()
+
+    # 0. Handle participant_events.* (join / leave / update) idempotently in DB
+    if event_type.startswith("participant_events."):
+        from app.services.participant_service import get_meeting_participants_summary, upsert_participant_event
+        p_data = payload.get("data", {}).get("data", {}) or payload.get("data", {})
+        part = p_data.get("participant") or p_data
+        p_name = (part.get("name") or "").strip()
+        p_id = str(part.get("id") or "")
+        ev_kind = "leave" if event_type == "participant_events.leave" else ("update" if event_type == "participant_events.update" else "join")
+        await upsert_participant_event(
+            meeting_id=meeting_id,
+            provider_participant_id=p_id,
+            participant_name=p_name,
+            event_type=ev_kind,
+            db=db,
+            is_bot=bool(part.get("is_bot", False)),
+        )
+        summary = await get_meeting_participants_summary(meeting_id, db)
+        await manager.broadcast_to_meeting(str(meeting_id), {
+            "type": "participants_updated",
+            **summary,
+        })
+        return {"ok": True, "event": event_type, "human_count": summary["human_count"]}
     if agent:
         agent.agent_status = "disconnected"
         agent.last_error = dispatch_result.get("message")
@@ -552,6 +583,29 @@ async def recall_transcript_webhook(
 
     agent_res = await db.execute(select(AgentSession).where(AgentSession.meeting_id == meeting_id))
     agent = agent_res.scalar_one_or_none()
+
+    # 0. Handle participant_events.* (join / leave / update) idempotently in DB
+    if event_type.startswith("participant_events."):
+        from app.services.participant_service import get_meeting_participants_summary, upsert_participant_event
+        p_data = payload.get("data", {}).get("data", {}) or payload.get("data", {})
+        part = p_data.get("participant") or p_data
+        p_name = (part.get("name") or "").strip()
+        p_id = str(part.get("id") or "")
+        ev_kind = "leave" if event_type == "participant_events.leave" else ("update" if event_type == "participant_events.update" else "join")
+        await upsert_participant_event(
+            meeting_id=meeting_id,
+            provider_participant_id=p_id,
+            participant_name=p_name,
+            event_type=ev_kind,
+            db=db,
+            is_bot=bool(part.get("is_bot", False)),
+        )
+        summary = await get_meeting_participants_summary(meeting_id, db)
+        await manager.broadcast_to_meeting(str(meeting_id), {
+            "type": "participants_updated",
+            **summary,
+        })
+        return {"ok": True, "event": event_type, "human_count": summary["human_count"]}
 
     # 1. Handle bot.status_change lifecycle events
     if event_type == "bot.status_change":
@@ -761,8 +815,55 @@ async def end_meeting(
     meeting.status = "ended"
     meeting.lifecycle_state = "COMPLETED"
     meeting.end_time = datetime.utcnow()
+
+    # Reconcile any final transcript segments from Recall.ai before marking finalized
+    if meeting.provider != "mock" and agent and agent.provider_bot_id:
+        from app.services.provider_service import fetch_recall_final_transcript
+        from sqlalchemy import func
+        final_utts = await fetch_recall_final_transcript(agent.provider_bot_id)
+        if final_utts:
+            seq_res = await db.execute(
+                select(func.max(TranscriptSegment.sequence_no)).where(TranscriptSegment.meeting_id == meeting_id)
+            )
+            next_seq = (seq_res.scalar_one_or_none() or 0) + 1
+            for idx, utt in enumerate(final_utts):
+                words = utt.get("words") or []
+                u_text = " ".join(w.get("text", "") for w in words).strip() or (utt.get("text") or "").strip()
+                if not u_text:
+                    continue
+                part = utt.get("participant") or {}
+                u_speaker = (part.get("name") or utt.get("speaker") or "Unknown speaker").strip()
+                u_spk_id = str(part.get("id") or f"recall-{u_speaker.lower().replace(' ', '-')[:16]}")
+                ev_id = str(utt.get("id") or f"final-{agent.provider_bot_id}-{idx}")
+                dup = await db.execute(
+                    select(TranscriptSegment.id).where(
+                        TranscriptSegment.meeting_id == meeting_id,
+                        TranscriptSegment.provider_event_id == ev_id,
+                    )
+                )
+                if dup.scalar_one_or_none():
+                    continue
+                db.add(TranscriptSegment(
+                    meeting_id=meeting_id,
+                    sequence_no=next_seq,
+                    start_time=datetime.utcnow(),
+                    end_time=datetime.utcnow(),
+                    speaker_id=u_spk_id,
+                    speaker_name=u_speaker,
+                    source_language=meeting.transcription_language if meeting.transcription_language != "auto" else "en",
+                    provider_event_id=ev_id,
+                    source_text=u_text,
+                    translations={},
+                    target_language=meeting.target_language or "en",
+                    translation_status="completed",
+                    confidence=0.95,
+                    is_final=True,
+                ))
+                next_seq += 1
+
+    meeting.transcript_finalized = True
     await db.commit()
-    return {"status": "ended", "lifecycle_state": meeting.lifecycle_state}
+    return {"status": "ended", "lifecycle_state": meeting.lifecycle_state, "transcript_finalized": True}
 
 
 @meeting_router.get("/{meeting_id}/status")
@@ -800,6 +901,9 @@ async def get_meeting_status(
                 agent.agent_status = "disconnected"
             await db.commit()
 
+    from app.services.participant_service import get_meeting_participants_summary
+    part_summary = await get_meeting_participants_summary(meeting_id, db)
+
     return {
         "meeting_status": meeting.status,
         "lifecycle_state": meeting.lifecycle_state,
@@ -809,7 +913,19 @@ async def get_meeting_status(
         "last_error": agent.last_error if agent else None,
         "heartbeat_at": agent.heartbeat_at.isoformat() if agent and agent.heartbeat_at else None,
         "capture_gap": agent.capture_gap if agent else False,
+        **part_summary,
     }
+
+
+@meeting_router.get("/{meeting_id}/participants")
+async def get_meeting_participants(
+    meeting_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.participant_service import get_meeting_participants_summary
+    await MeetingService.get_meeting(meeting_id, current_user.id, db)
+    return await get_meeting_participants_summary(meeting_id, db)
 
 
 # ============================================================
@@ -844,9 +960,12 @@ async def get_transcript(
 async def export_transcript(
     meeting_id: uuid.UUID,
     format: str = "txt",
+    language: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.services.translation_service import normalize_lang_code, translate_segment_text
+
     m_res = await db.execute(
         select(Meeting).where(Meeting.id == meeting_id, Meeting.host_user_id == current_user.id)
     )
@@ -854,28 +973,75 @@ async def export_transcript(
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
 
+    if meeting.status == "active" and meeting.lifecycle_state == "FINALIZING":
+        raise HTTPException(status_code=409, detail="Transcript finalization is still processing. Please retry shortly.")
+
     res = await db.execute(
         select(TranscriptSegment)
         .where(TranscriptSegment.meeting_id == meeting_id, TranscriptSegment.is_final == True)
-        .order_by(TranscriptSegment.sequence_no)
+        .order_by(TranscriptSegment.sequence_no, TranscriptSegment.start_time)
     )
     segments = list(res.scalars().all())
 
+    req_lang = normalize_lang_code(language) if language else None
+    src_lang = meeting.source_language or (segments[0].source_language if segments else "auto")
+    selected_lang = req_lang or meeting.target_language or src_lang
+
+    date_str = meeting.created_at.strftime("%Y-%m-%d %H:%M UTC") if meeting.created_at else "Unknown"
+    dur_str = "In progress"
+    if meeting.start_time and meeting.end_time:
+        secs = max(0, int((meeting.end_time - meeting.start_time).total_seconds()))
+        dur_str = f"{secs // 60}m {secs % 60}s"
+
     lines = [
-        f"NAXMEET Transcript — {meeting.title}",
-        f"Meeting URL: {meeting.meeting_url}",
-        f"State: {meeting.lifecycle_state}",
+        "NEXMEET — MEETING TRANSCRIPT",
+        "",
+        f"Meeting: {meeting.title}",
+        f"Date: {date_str}",
+        f"Duration: {dur_str}",
+        f"Source Language: {src_lang}",
+        f"Selected Language: {selected_lang}",
         "",
     ]
+
+    changed = False
     for s in segments:
-        ts = s.start_time.strftime("%H:%M:%S") if s.start_time else ""
-        lines.append(f"[{ts}] {s.speaker_name}: {s.source_text}")
+        ts = s.start_time.strftime("%H:%M:%S") if s.start_time else "00:00:00"
+        speaker = s.speaker_name or "Unknown speaker"
+        s_src = normalize_lang_code(s.source_language)
+        out_text = s.source_text
+
+        if req_lang and req_lang != s_src:
+            cached_tr = (s.translations or {}).get(req_lang)
+            if cached_tr:
+                out_text = cached_tr
+            else:
+                tr = await translate_segment_text(s.source_text, s_src, req_lang)
+                if tr.get("translation_status") == "completed" and tr.get("translated_text"):
+                    out_text = tr["translated_text"]
+                    tr_map = dict(s.translations or {})
+                    tr_map[req_lang] = out_text
+                    s.translations = tr_map
+                    changed = True
+                else:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Unable to translate segment #{s.sequence_no} into '{req_lang}' for export.",
+                    )
+
+        lines.append(f"[{ts}] {speaker}:")
+        lines.append(out_text)
+        lines.append("")
+
+    if changed:
+        await db.commit()
 
     content = "\n".join(lines)
     ext = "md" if format == "md" else "txt"
-    return PlainTextResponse(
-        content=content,
-        headers={"Content-Disposition": f'attachment; filename="transcript-{meeting_id}.{ext}"'},
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="text/plain; charset=utf-8" if ext == "txt" else "text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="nexmeet-transcript-{meeting_id}.{ext}"'},
     )
 
 
@@ -1162,17 +1328,27 @@ async def chat(
         for a in ai_res.scalars().all()
     ]
 
-    response = await ask_ai_chat(
-        data.question,
-        seg_dicts,
-        history=history,
-        historical_context=historical_context,
-        meeting_title=meeting.title,
-        response_language=resp_lang,
-        user_identity=f"{current_user.name} ({current_user.email})",
-        stored_action_items=action_dicts,
-        mode=data.mode,
+    from app.services.task_flowchart_service import handle_chatbot_task_command
+    task_cmd_response = await handle_chatbot_task_command(
+        question=data.question,
+        user=current_user,
+        meeting_id=meeting_id,
+        db=db,
     )
+    if task_cmd_response is not None:
+        response = task_cmd_response
+    else:
+        response = await ask_ai_chat(
+            data.question,
+            seg_dicts,
+            history=history,
+            historical_context=historical_context,
+            meeting_title=meeting.title,
+            response_language=resp_lang,
+            user_identity=f"{current_user.name} ({current_user.email})",
+            stored_action_items=action_dicts,
+            mode=data.mode,
+        )
 
     user_msg = MeetingChatMessage(
         meeting_id=meeting_id,
@@ -1313,6 +1489,24 @@ async def list_action_items(
     return list(result.scalars().all())
 
 
+@action_router.get("/tasks/my-flowchart")
+async def get_my_task_flowchart(
+    meeting_id: Optional[uuid.UUID] = None,
+    filter: str = "all",
+    last_meeting: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.task_flowchart_service import get_user_task_flowchart
+    return await get_user_task_flowchart(
+        user=current_user,
+        db=db,
+        meeting_id=meeting_id,
+        status_filter=filter,
+        last_meeting_only=last_meeting,
+    )
+
+
 @action_router.patch("/action-items/{item_id}", response_model=ActionItemOut)
 async def update_action_item(
     item_id: uuid.UUID,
@@ -1320,16 +1514,90 @@ async def update_action_item(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.services.task_flowchart_service import (
+        VALID_TASK_STATUSES,
+        is_user_authorized_for_task,
+        normalize_task_status,
+    )
     result = await db.execute(select(ActionItem).where(ActionItem.id == item_id))
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Action item not found")
 
-    for field, value in data.model_dump(exclude_none=True).items():
+    m_res = await db.execute(select(Meeting).where(Meeting.id == item.meeting_id))
+    meeting = m_res.scalar_one_or_none()
+    if not is_user_authorized_for_task(item, meeting, current_user):
+        raise HTTPException(status_code=403, detail="Not authorized to update this task")
+
+    updates = data.model_dump(exclude_none=True)
+    # Preserve original assignment/ownership unless explicitly changed by host/admin
+    if "status" in updates:
+        norm = normalize_task_status(updates["status"])
+        if norm not in VALID_TASK_STATUSES:
+            raise HTTPException(status_code=400, detail="Invalid task status")
+        item.status = norm
+        item.completed_at = datetime.utcnow() if norm == "completed" else None
+        del updates["status"]
+
+    if "priority" in updates:
+        p = str(updates["priority"]).lower()
+        if p not in ("low", "medium", "high", "urgent"):
+            raise HTTPException(status_code=400, detail="Invalid priority")
+        item.priority = p
+        del updates["priority"]
+
+    for field, value in updates.items():
+        if field in ("owner",) and item.owner and current_user.role != "admin" and (not meeting or meeting.host_user_id != current_user.id):
+            continue
         setattr(item, field, value)
+
     await db.commit()
     await db.refresh(item)
     return item
+
+
+@action_router.put("/action-items/{item_id}/notes")
+async def upsert_task_personal_note(
+    item_id: uuid.UUID,
+    payload: dict,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.models import TaskPersonalNote
+    from app.services.task_flowchart_service import is_user_authorized_for_task
+
+    result = await db.execute(select(ActionItem).where(ActionItem.id == item_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Action item not found")
+
+    m_res = await db.execute(select(Meeting).where(Meeting.id == item.meeting_id))
+    meeting = m_res.scalar_one_or_none()
+    if not is_user_authorized_for_task(item, meeting, current_user):
+        raise HTTPException(status_code=403, detail="Not authorized to access notes for this task")
+
+    content = str(payload.get("content", ""))
+    n_res = await db.execute(
+        select(TaskPersonalNote).where(
+            TaskPersonalNote.task_id == item_id,
+            TaskPersonalNote.user_id == current_user.id,
+        )
+    )
+    note_obj = n_res.scalar_one_or_none()
+    if not note_obj:
+        note_obj = TaskPersonalNote(task_id=item_id, user_id=current_user.id, content=content)
+        db.add(note_obj)
+    else:
+        note_obj.content = content
+        note_obj.updated_at = datetime.utcnow()
+
+    await db.commit()
+    await db.refresh(note_obj)
+    return {
+        "task_id": str(item_id),
+        "content": note_obj.content,
+        "updated_at": note_obj.updated_at.isoformat() if note_obj.updated_at else None,
+    }
 
 
 # ============================================================

@@ -48,7 +48,10 @@ async def create_tables():
             migrations = [
                 ("meetings", "lifecycle_state", "VARCHAR(50) DEFAULT 'CREATED'"),
                 ("meetings", "failure_reason", "TEXT"),
+                ("meetings", "source_language", "VARCHAR(16) DEFAULT 'auto'"),
+                ("meetings", "transcription_language", "VARCHAR(16) DEFAULT 'auto'"),
                 ("meetings", "target_language", "VARCHAR(16) DEFAULT 'en'"),
+                ("meetings", "transcript_finalized", "BOOLEAN DEFAULT 0"),
                 ("agent_sessions", "provider_bot_id", "VARCHAR(255)"),
                 ("agent_sessions", "last_error", "TEXT"),
                 ("transcript_segments", "language_detected", "VARCHAR(20)"),
@@ -58,6 +61,11 @@ async def create_tables():
                 ("transcript_segments", "translation_status", "VARCHAR(32) DEFAULT 'pending'"),
                 ("transcript_segments", "translation_error", "TEXT"),
                 ("transcript_segments", "translation_latency_ms", "INTEGER"),
+                ("action_items", "description", "TEXT"),
+                ("action_items", "assigned_by", "VARCHAR(255)"),
+                ("action_items", "assignee_user_id", "CHAR(32)"),
+                ("action_items", "priority", "VARCHAR(20) DEFAULT 'medium'"),
+                ("action_items", "completed_at", "DATETIME"),
                 ("transcript_segments", "tts_latency_ms", "INTEGER"),
                 ("transcript_segments", "audio_languages", "JSON DEFAULT '[]'"),
             ]

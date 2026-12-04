@@ -65,7 +65,13 @@ def _store_cached_audio(segment_id: str, target_lang: str, audio_bytes: bytes) -
 
 
 def is_audio_language_supported(lang: str) -> bool:
-    return normalize_lang_code(lang) in ELEVENLABS_AUDIO_LANGUAGES
+    code = normalize_lang_code(lang)
+    if code in ELEVENLABS_AUDIO_LANGUAGES:
+        return True
+    # OpenAI TTS fallback supports broader multilingual text (including Gujarati, Bengali, Marathi, etc.) when configured
+    if code in CAPTION_LANGUAGES and bool((settings.OPENAI_API_KEY or "").strip()):
+        return True
+    return False
 
 
 async def synthesize_translated_audio(
@@ -106,13 +112,60 @@ async def synthesize_translated_audio(
             "audio_url": None,
             "latency_ms": 0,
             "cached": False,
-            "error": f"Language '{lang}' is not supported by ElevenLabs eleven_multilingual_v2 TTS.",
+            "error": f"Language '{lang}' TTS is not supported by configured providers.",
         }
 
     audio_url = f"/api/meetings/{meeting_id}/segments/{segment_id}/audio?lang={lang}"
     cached = get_cached_audio(segment_id, lang)
     if cached is not None:
         return {"ok": True, "audio_url": audio_url, "latency_ms": 0, "cached": True, "error": None}
+
+    # If ElevenLabs eleven_multilingual_v2 does not support this language (e.g. Gujarati 'gu'),
+    # use OpenAI multilingual TTS (gpt-4o-mini-tts) when OPENAI_API_KEY is configured.
+    if lang not in ELEVENLABS_AUDIO_LANGUAGES:
+        if not (settings.OPENAI_API_KEY or "").strip():
+            return {
+                "ok": False,
+                "audio_url": None,
+                "latency_ms": 0,
+                "cached": False,
+                "error": f"Language '{lang}' is not supported by ElevenLabs eleven_multilingual_v2 and OPENAI_API_KEY is not configured.",
+            }
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    "https://api.openai.com/v1/audio/speech",
+                    headers={
+                        "Authorization": f"Bearer {settings.OPENAI_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": "gpt-4o-mini-tts",
+                        "voice": "alloy",
+                        "input": text,
+                        "response_format": "mp3",
+                        "instructions": f"Speak clearly in {CAPTION_LANGUAGES.get(lang, {}).get('name', lang)} language.",
+                    },
+                    timeout=20,
+                )
+                resp.raise_for_status()
+                audio_bytes = resp.content
+            if not audio_bytes:
+                raise ValueError("OpenAI TTS returned empty audio payload")
+            _store_cached_audio(segment_id, lang, audio_bytes)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return {"ok": True, "audio_url": audio_url, "latency_ms": latency_ms, "cached": False, "error": None}
+        except Exception as e:
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            logger.error(f"OpenAI TTS fallback failed (lang={lang}, seg={segment_id}): {e}")
+            return {
+                "ok": False,
+                "audio_url": None,
+                "latency_ms": latency_ms,
+                "cached": False,
+                "error": f"TTS unavailable for '{lang}': {str(e)}",
+            }
 
     voice_id = (settings.ELEVENLABS_VOICE_ID or "").strip() or "JBFqnCBsd6RMkjVDRZzb"
     model_id = (settings.ELEVENLABS_MODEL_ID or "").strip() or "eleven_multilingual_v2"

@@ -53,6 +53,8 @@ class MeetingService:
             host_user_id=host_id,
             status="pending",
             consent_status="pending",
+            source_language=(data.source_language or "auto").strip().lower(),
+            transcription_language=(data.transcription_language or data.source_language or "auto").strip().lower(),
             target_language=target_lang,
         )
         db.add(meeting)
