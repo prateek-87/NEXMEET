@@ -116,6 +116,7 @@ async def _dispatch_recall_bot(meeting_id: str, meeting_url: str) -> Dict[str, A
         "meeting_url": meeting_url,
         "bot_name": "NAXMEET AI Participant",
         "recording_config": {
+            "video_mixed_mp4": {},
             "transcript": {
                 "provider": transcript_provider,
                 "diarization": {

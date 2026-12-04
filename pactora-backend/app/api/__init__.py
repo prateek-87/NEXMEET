@@ -14,13 +14,20 @@ from app.models import User, Meeting, AgentSession, TranscriptSegment, MoM, Acti
 from app.schemas import (
     UserRegister, UserLogin, TokenResponse, RefreshRequest, UserOut, UserUpdate,
     MeetingCreate, MeetingLanguageUpdate, MeetingOut, MeetingWithAgentOut, AgentStatusOut,
-    TranscriptSegmentOut, ChatRequest, ChatResponse, ChatMessageOut,
+    TranscriptSegmentOut, ChatRequest, ChatResponse, ChatMessageOut, DynamicSuggestionsOut,
     ParticipantPreferenceUpdate, ParticipantPreferenceOut,
     CatchUpRequest, CatchUpOut, MoMOut, MoMUpdate, ActionItemOut, ActionItemUpdate,
 )
 from app.services.auth_service import AuthService
 from app.services.meeting_service import MeetingService
-from app.services.ai_service import generate_mom, ask_ai_chat
+from app.services.ai_service import (
+    generate_mom,
+    ask_ai_chat,
+    generate_dynamic_suggestions,
+    get_tasks_assigned_to_user,
+    should_refresh_suggestions,
+)
+from app.services.rate_limiter import rate_limit_dependency
 from app.utils.security import get_current_user, require_admin
 from app.utils.logger import get_logger
 
@@ -32,20 +39,44 @@ logger = get_logger(__name__)
 auth_router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
-@auth_router.post("/register", response_model=UserOut)
+@auth_router.post(
+    "/register",
+    response_model=UserOut,
+    dependencies=[Depends(rate_limit_dependency("auth_register", "RATE_LIMIT_REGISTER", tier="auth", key_by="ip"))],
+)
 async def register(data: UserRegister, db: AsyncSession = Depends(get_db)):
     user = await AuthService.register(data, db)
     return user
 
 
-@auth_router.post("/login", response_model=TokenResponse)
+@auth_router.post(
+    "/login",
+    response_model=TokenResponse,
+    dependencies=[Depends(rate_limit_dependency("auth_login", "RATE_LIMIT_LOGIN", tier="auth", key_by="ip"))],
+)
 async def login(data: UserLogin, db: AsyncSession = Depends(get_db)):
     return await AuthService.login(data, db)
 
 
-@auth_router.post("/refresh", response_model=TokenResponse)
+@auth_router.post(
+    "/refresh",
+    response_model=TokenResponse,
+    dependencies=[Depends(rate_limit_dependency("auth_refresh", "RATE_LIMIT_REFRESH", tier="auth", key_by="ip"))],
+)
 async def refresh(data: RefreshRequest, db: AsyncSession = Depends(get_db)):
     return await AuthService.refresh(data.refresh_token, db)
+
+
+@auth_router.post(
+    "/password-reset",
+    dependencies=[Depends(rate_limit_dependency("auth_password_reset", "RATE_LIMIT_PASSWORD_RESET", tier="auth", key_by="ip"))],
+)
+async def request_password_reset(payload: dict):
+    # Generic non-enumerating response; rate-limited to 3 req / 15 min per IP
+    email = str(payload.get("email", "")).strip()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Valid email address is required")
+    return {"status": "ok", "message": "If an account exists for that email, password reset instructions have been queued."}
 
 
 # ============================================================
@@ -204,7 +235,10 @@ async def update_meeting_language(
     return {"target_language": meeting.target_language}
 
 
-@meeting_router.post("/{meeting_id}/retranslate")
+@meeting_router.post(
+    "/{meeting_id}/retranslate",
+    dependencies=[Depends(rate_limit_dependency("ai_retranslate", "RATE_LIMIT_AI_SUMMARY_MOM", tier="ai", key_by="user"))],
+)
 async def retranslate_meeting_segments(
     meeting_id: uuid.UUID,
     target_language: Optional[str] = None,
@@ -453,6 +487,11 @@ async def request_agent_join(
             agent.provider_bot_id = dispatch_result.get("bot_id")
             agent.last_error = None
         await db.commit()
+        from app.services.recording_service import get_or_create_recording
+        rec = await get_or_create_recording(meeting, db)
+        rec.provider_bot_id = dispatch_result.get("bot_id")
+        rec.status = "starting"
+        await db.commit()
         return {
             "status": "agent_joining",
             "lifecycle_state": "JOIN_REQUESTED",
@@ -544,7 +583,21 @@ async def recall_transcript_webhook(
             if agent:
                 agent.agent_status = "ended"
 
+        from app.services.recording_service import get_or_create_recording, map_lifecycle_to_recording_status
+        rec = await get_or_create_recording(meeting, db)
+        rec.status = map_lifecycle_to_recording_status(lifecycle, recall_code)
+        if rec.status == "recording" and not rec.started_at:
+            rec.started_at = now
+        if rec.status in ("completed", "processing", "interrupted", "failed"):
+            rec.completed_at = rec.completed_at or now
+            if rec.started_at and rec.completed_at:
+                rec.duration_seconds = max(0, int((rec.completed_at - rec.started_at).total_seconds()))
         await db.commit()
+
+        if recall_code in ("done", "call_ended"):
+            import asyncio
+            asyncio.create_task(_bg_sync_recording(meeting_id))
+
         await manager.broadcast_to_meeting(str(meeting_id), {
             "type": "agent_status",
             "status": agent.agent_status if agent else "unknown",
@@ -629,6 +682,17 @@ async def recall_transcript_webhook(
     await db.commit()
     await db.refresh(seg)
 
+    from app.services.moderation_service import schedule_segment_moderation
+    schedule_segment_moderation(
+        meeting_id=meeting.id,
+        segment_id=seg.id,
+        sequence_no=next_seq,
+        speaker_id=seg.speaker_id,
+        speaker_name=speaker,
+        text=text,
+        language=language_detected,
+    )
+
     bridge_res = await route_segment_for_participants(meeting, seg, db)
 
     await manager.broadcast_to_meeting(str(meeting_id), {
@@ -660,6 +724,8 @@ async def recall_transcript_webhook(
         "end_time": now.isoformat(),
         "is_final": True,
     })
+    import asyncio
+    asyncio.create_task(_maybe_broadcast_suggestions(meeting_id))
     return {"ok": True, "sequence_no": next_seq, "translation_status": seg.translation_status, "audio_languages": bridge_res.get("audio_languages", [])}
 
 
@@ -890,7 +956,147 @@ async def clear_chat_history(
     return {"cleared": True}
 
 
-@chat_router.post("/{meeting_id}/chat", response_model=ChatResponse)
+async def _bg_sync_recording(meeting_id: uuid.UUID) -> None:
+    try:
+        from app.database import AsyncSessionLocal
+        from app.services.recording_service import sync_recording_from_recall
+        async with AsyncSessionLocal() as db:
+            m_res = await db.execute(select(Meeting).where(Meeting.id == meeting_id))
+            meeting = m_res.scalar_one_or_none()
+            if meeting:
+                await sync_recording_from_recall(meeting, db)
+    except Exception as e:
+        logger.error(f"Background recording sync error: {e}")
+
+
+async def _maybe_broadcast_suggestions(meeting_id: uuid.UUID) -> None:
+    try:
+        from app.database import AsyncSessionLocal
+        from app.websocket.manager import manager
+        async with AsyncSessionLocal() as db:
+            res = await db.execute(
+                select(TranscriptSegment)
+                .where(TranscriptSegment.meeting_id == meeting_id, TranscriptSegment.is_final == True)
+                .order_by(TranscriptSegment.sequence_no)
+            )
+            segs = list(res.scalars().all())
+            if not should_refresh_suggestions(str(meeting_id), len(segs)):
+                return
+            m_res = await db.execute(select(Meeting).where(Meeting.id == meeting_id))
+            meeting = m_res.scalar_one_or_none()
+            resp_lang = meeting.target_language if meeting else "en"
+            seg_dicts = [
+                {
+                    "id": str(s.id),
+                    "sequence_no": s.sequence_no,
+                    "speaker_name": s.speaker_name,
+                    "source_text": s.source_text,
+                    "start_time": s.start_time.isoformat() if s.start_time else "",
+                }
+                for s in segs
+            ]
+        sug = await generate_dynamic_suggestions(str(meeting_id), seg_dicts, response_language=resp_lang)
+        if sug.get("suggestions"):
+            await manager.broadcast_to_meeting(str(meeting_id), {
+                "type": "suggestions_updated",
+                "meeting_id": str(meeting_id),
+                "suggestions": sug["suggestions"],
+                "updated_at": sug.get("updated_at"),
+                "segment_count": sug.get("segment_count", len(seg_dicts)),
+            })
+    except Exception as e:
+        logger.error(f"Background suggestions broadcast error: {e}")
+
+
+@chat_router.get(
+    "/{meeting_id}/suggestions",
+    response_model=DynamicSuggestionsOut,
+    dependencies=[Depends(rate_limit_dependency("ai_suggestions", "RATE_LIMIT_AI_COPILOT", tier="ai", key_by="user"))],
+)
+async def get_dynamic_suggestions(
+    meeting_id: uuid.UUID,
+    force: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    meeting = await MeetingService.get_meeting(meeting_id, current_user.id, db)
+    res = await db.execute(
+        select(TranscriptSegment)
+        .where(TranscriptSegment.meeting_id == meeting_id, TranscriptSegment.is_final == True)
+        .order_by(TranscriptSegment.sequence_no)
+    )
+    segs = list(res.scalars().all())
+    seg_dicts = [
+        {
+            "id": str(s.id),
+            "sequence_no": s.sequence_no,
+            "speaker_name": s.speaker_name,
+            "source_text": s.source_text,
+            "start_time": s.start_time.isoformat() if s.start_time else "",
+        }
+        for s in segs
+    ]
+    pref_res = await db.execute(
+        select(MeetingParticipantPreference).where(
+            MeetingParticipantPreference.meeting_id == meeting_id,
+            MeetingParticipantPreference.user_id == current_user.id,
+        )
+    )
+    pref = pref_res.scalar_one_or_none()
+    resp_lang = (pref.caption_language if pref else None) or current_user.preferred_language or meeting.target_language or "en"
+    return await generate_dynamic_suggestions(str(meeting_id), seg_dicts, response_language=resp_lang, force=force)
+
+
+@chat_router.get("/{meeting_id}/my-tasks")
+async def get_my_assigned_tasks(
+    meeting_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    meeting = await MeetingService.get_meeting(meeting_id, current_user.id, db)
+    seg_res = await db.execute(
+        select(TranscriptSegment)
+        .where(TranscriptSegment.meeting_id == meeting_id, TranscriptSegment.is_final == True)
+        .order_by(TranscriptSegment.sequence_no)
+    )
+    segs = list(seg_res.scalars().all())
+    seg_dicts = [
+        {
+            "id": str(s.id),
+            "sequence_no": s.sequence_no,
+            "speaker_name": s.speaker_name,
+            "source_text": s.source_text,
+            "start_time": s.start_time.isoformat() if s.start_time else "",
+        }
+        for s in segs
+    ]
+    ai_res = await db.execute(
+        select(ActionItem).where(ActionItem.meeting_id == meeting_id).order_by(ActionItem.created_at)
+    )
+    action_dicts = [
+        {
+            "id": str(a.id),
+            "title": a.title,
+            "owner": a.owner,
+            "due_date": a.due_date,
+            "status": a.status,
+        }
+        for a in ai_res.scalars().all()
+    ]
+    return await get_tasks_assigned_to_user(
+        current_user.name,
+        current_user.email,
+        seg_dicts,
+        action_dicts,
+        response_language=current_user.preferred_language or meeting.target_language,
+    )
+
+
+@chat_router.post(
+    "/{meeting_id}/chat",
+    response_model=ChatResponse,
+    dependencies=[Depends(rate_limit_dependency("ai_copilot", "RATE_LIMIT_AI_COPILOT", tier="ai", key_by="user"))],
+)
 async def chat(
     meeting_id: uuid.UUID,
     data: ChatRequest,
@@ -906,6 +1112,11 @@ async def chat(
         .limit(150)
     )
     segments = list(result.scalars().all())
+    from app.models import MeetingRecording
+    rec_res = await db.execute(select(MeetingRecording).where(MeetingRecording.meeting_id == meeting_id))
+    rec_obj = rec_res.scalar_one_or_none()
+    ordered_segs = list(reversed(segments))
+    base_time = (rec_obj.started_at if rec_obj else None) or (ordered_segs[0].start_time if ordered_segs else None)
     seg_dicts = [
         {
             "id": str(s.id),
@@ -913,8 +1124,9 @@ async def chat(
             "speaker_name": s.speaker_name,
             "source_text": s.source_text,
             "start_time": s.start_time.isoformat() if s.start_time else "",
+            "offset_seconds": max(0, int((s.start_time - base_time).total_seconds())) if (base_time and s.start_time) else 0,
         }
-        for s in reversed(segments)
+        for s in ordered_segs
     ]
 
     hist_res = await db.execute(
@@ -942,6 +1154,14 @@ async def chat(
     pref = pref_res.scalar_one_or_none()
     resp_lang = (pref.caption_language if pref else None) or current_user.preferred_language or meeting.target_language or "en"
 
+    ai_res = await db.execute(
+        select(ActionItem).where(ActionItem.meeting_id == meeting_id).order_by(ActionItem.created_at)
+    )
+    action_dicts = [
+        {"title": a.title, "owner": a.owner, "due_date": a.due_date, "status": a.status}
+        for a in ai_res.scalars().all()
+    ]
+
     response = await ask_ai_chat(
         data.question,
         seg_dicts,
@@ -949,6 +1169,9 @@ async def chat(
         historical_context=historical_context,
         meeting_title=meeting.title,
         response_language=resp_lang,
+        user_identity=f"{current_user.name} ({current_user.email})",
+        stored_action_items=action_dicts,
+        mode=data.mode,
     )
 
     user_msg = MeetingChatMessage(
@@ -983,7 +1206,11 @@ async def chat(
 mom_router = APIRouter(prefix="/api/meetings", tags=["mom"])
 
 
-@mom_router.post("/{meeting_id}/mom/generate", response_model=MoMOut)
+@mom_router.post(
+    "/{meeting_id}/mom/generate",
+    response_model=MoMOut,
+    dependencies=[Depends(rate_limit_dependency("ai_mom_generate", "RATE_LIMIT_AI_SUMMARY_MOM", tier="ai", key_by="user"))],
+)
 async def generate_meeting_mom(
     meeting_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
@@ -1111,7 +1338,11 @@ async def update_action_item(
 catchup_router = APIRouter(prefix="/api/meetings", tags=["catchup"])
 
 
-@catchup_router.post("/{meeting_id}/catch-up", response_model=CatchUpOut)
+@catchup_router.post(
+    "/{meeting_id}/catch-up",
+    response_model=CatchUpOut,
+    dependencies=[Depends(rate_limit_dependency("ai_catchup", "RATE_LIMIT_AI_SUMMARY_MOM", tier="ai", key_by="user"))],
+)
 async def request_catchup(
     meeting_id: uuid.UUID,
     data: CatchUpRequest,

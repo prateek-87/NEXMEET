@@ -42,6 +42,31 @@ class UserOut(BaseModel):
         from_attributes = True
 
 
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class UserUpdate(BaseModel):
     name: Optional[str] = None
     preferred_language: Optional[str] = None
@@ -73,6 +98,31 @@ class MeetingOut(BaseModel):
     start_time: Optional[datetime]
     end_time: Optional[datetime]
     created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
 
     class Config:
         from_attributes = True
@@ -119,10 +169,36 @@ class TranscriptSegmentOut(BaseModel):
         from_attributes = True
 
 
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 # ---- Chat Schemas ----
 class ChatRequest(BaseModel):
     question: str
     meeting_id: uuid.UUID
+    mode: str = "meeting"  # meeting | general
 
 
 class ChatResponse(BaseModel):
@@ -131,6 +207,14 @@ class ChatResponse(BaseModel):
     has_context: bool
     error: Optional[str] = None
     message_id: Optional[str] = None
+    structured: Optional[Dict[str, Any]] = None
+
+
+class DynamicSuggestionsOut(BaseModel):
+    suggestions: List[str]
+    updated_at: Optional[str] = None
+    cached: bool = False
+    segment_count: int = 0
 
 
 class ParticipantPreferenceUpdate(BaseModel):
@@ -160,6 +244,31 @@ class ParticipantPreferenceOut(BaseModel):
         from_attributes = True
 
 
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class ChatMessageOut(BaseModel):
     id: uuid.UUID
     role: str
@@ -168,6 +277,31 @@ class ChatMessageOut(BaseModel):
     source_segments: List[Dict[str, Any]]
     error_message: Optional[str] = None
     created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
 
     class Config:
         from_attributes = True
@@ -204,6 +338,31 @@ class CatchUpOut(BaseModel):
         from_attributes = True
 
 
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 # ---- MoM Schemas ----
 class MoMOut(BaseModel):
     id: uuid.UUID
@@ -215,6 +374,31 @@ class MoMOut(BaseModel):
     is_reviewed: bool
     is_shared: bool
     generated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
 
     class Config:
         from_attributes = True
@@ -237,6 +421,31 @@ class ActionItemOut(BaseModel):
     status: str
     source_segment_ids: List[str]
     created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class MeetingRecordingOut(BaseModel):
+    id: uuid.UUID
+    meeting_id: uuid.UUID
+    meeting_title: Optional[str] = None
+    meeting_provider: Optional[str] = None
+    meeting_url: Optional[str] = None
+    status: str
+    format: str
+    quality: str
+    file_size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    participants: List[str] = []
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    retention_days: int = 90
+    error_message: Optional[str] = None
+    playback_url: Optional[str] = None
+    has_file: bool = False
+    created_at: datetime
+    updated_at: datetime
 
     class Config:
         from_attributes = True

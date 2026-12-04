@@ -143,6 +143,30 @@ class MeetingParticipantPreference(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class MeetingRecording(Base):
+    __tablename__ = "meeting_recordings"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("meetings.id"), nullable=False, unique=True, index=True)
+    host_user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+    provider_bot_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    provider_recording_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(40), default="not_started")  # not_started | waiting_for_consent | starting | recording | processing | completed | failed | interrupted
+    format: Mapped[str] = mapped_column(String(16), default="mp4")
+    quality: Mapped[str] = mapped_column(String(32), default="720p")
+    file_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider_download_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    file_size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    participants: Mapped[list] = mapped_column(JSON, default=[])
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    retention_days: Mapped[int] = mapped_column(Integer, default=90)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class CatchUpSummary(Base):
     __tablename__ = "catch_up_summaries"
 
@@ -258,3 +282,76 @@ class MCPApprovalRequest(Base):
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class IPWhitelistConfig(Base):
+    __tablename__ = "ip_whitelist_config"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    mode: Mapped[str] = mapped_column(String(32), default="DISABLED")  # DISABLED | ADMIN_ONLY | FULL_SERVER
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class IPWhitelistEntry(Base):
+    __tablename__ = "ip_whitelist_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    cidr_or_ip: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    description: Mapped[str] = mapped_column(String(255), default="")
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ModerationWordEntry(Base):
+    __tablename__ = "moderation_word_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    term: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    language: Mapped[str] = mapped_column(String(20), default="en", index=True)  # en | hi | hinglish
+    category: Mapped[str] = mapped_column(String(40), default="profanity")
+    default_severity: Mapped[str] = mapped_column(String(16), default="medium")  # low | medium | high
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ModerationAlertPreference(Base):
+    __tablename__ = "moderation_alert_preferences"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, unique=True)
+    alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    min_alert_severity: Mapped[str] = mapped_column(String(16), default="high")  # low | medium | high
+    confidence_threshold: Mapped[float] = mapped_column(Float, default=0.60)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ModerationDetection(Base):
+    __tablename__ = "moderation_detections"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("meetings.id"), nullable=False, index=True)
+    segment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    sequence_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    speaker_id: Mapped[str] = mapped_column(String(100), default="unknown")
+    speaker_name: Mapped[str] = mapped_column(String(255), default="Unknown speaker")
+    detected_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    original_text: Mapped[str] = mapped_column(Text, nullable=False)
+    detected_term: Mapped[str] = mapped_column(String(255), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False, index=True)  # low | medium | high
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    language: Mapped[str] = mapped_column(String(20), default="en")
+    detection_status: Mapped[str] = mapped_column(String(24), default="detected")  # detected | suppressed | error
+    review_status: Mapped[str] = mapped_column(String(24), default="pending_review")  # pending_review | confirmed_violation | false_positive
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    processing_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dedupe_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    alert_sent: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

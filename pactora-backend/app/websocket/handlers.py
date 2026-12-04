@@ -19,6 +19,9 @@ from app.models import (
     MeetingParticipantPreference,
     User,
 )
+from app.config import settings
+from app.services.ip_whitelist_service import check_ws_ip_access
+from app.services.rate_limiter import check_rate_limit, get_ws_client_ip, record_rate_limit_violation
 from app.utils.security import decode_token
 from app.database import AsyncSessionLocal
 from app.utils.logger import get_logger
@@ -28,6 +31,19 @@ logger = get_logger(__name__)
 
 async def meeting_ws_handler(websocket: WebSocket, meeting_id: str):
     """Main WebSocket handler for a meeting session."""
+    async with AsyncSessionLocal() as db:
+        ip_allowed, _mode, _ip = await check_ws_ip_access(websocket, f"/ws/meetings/{meeting_id}", db)
+    if not ip_allowed:
+        await websocket.close(code=4403, reason="Access denied: IP address is not whitelisted")
+        return
+
+    ws_ip = get_ws_client_ip(websocket)
+    conn_rl = await check_rate_limit("ws_connect", f"ip:{ws_ip}", settings.RATE_LIMIT_WS_CONNECT, tier="api")
+    if not conn_rl.allowed:
+        await record_rate_limit_violation(f"/ws/meetings/{meeting_id}", "ws_connect", ws_ip, None, conn_rl.current_count)
+        await websocket.close(code=4429, reason="Too many WebSocket connection attempts")
+        return
+
     await websocket.accept()
     # Expect first message to be auth
     try:
@@ -133,6 +149,35 @@ async def meeting_ws_handler(websocket: WebSocket, meeting_id: str):
 
             msg_type = msg.get("type")
 
+            if msg_type != "heartbeat_ack":
+                msg_rl = await check_rate_limit(
+                    "ws_message",
+                    f"user:{user_id}:meeting:{meeting_id}",
+                    settings.RATE_LIMIT_WS_MESSAGE,
+                    tier="api",
+                )
+                if not msg_rl.allowed:
+                    await record_rate_limit_violation(f"/ws/meetings/{meeting_id}", "ws_message", ws_ip, user_id, msg_rl.current_count)
+                    await manager.send_personal(websocket, {
+                        "type": "rate_limit_exceeded",
+                        "error_code": "RATE_LIMIT_EXCEEDED",
+                        "retry_after": msg_rl.retry_after,
+                        "detail": "WebSocket message rate limit exceeded. Please slow down.",
+                    })
+                    continue
+
+                if msg_type == "chat_query":
+                    ai_rl = await check_rate_limit("ai_copilot", f"user:{user_id}", settings.RATE_LIMIT_AI_COPILOT, tier="ai")
+                    if not ai_rl.allowed:
+                        await record_rate_limit_violation(f"/ws/meetings/{meeting_id}#chat_query", "ai_copilot", ws_ip, user_id, ai_rl.current_count)
+                        await manager.send_personal(websocket, {
+                            "type": "rate_limit_exceeded",
+                            "error_code": "RATE_LIMIT_EXCEEDED",
+                            "retry_after": ai_rl.retry_after,
+                            "detail": "AI Copilot rate limit exceeded. Please wait before asking another question.",
+                        })
+                        continue
+
             if msg_type == "heartbeat_ack":
                 # Update last_sequence acknowledgement
                 meta = manager.get_meta(websocket)
@@ -179,6 +224,16 @@ async def meeting_ws_handler(websocket: WebSocket, meeting_id: str):
                         db.add(seg)
                         await db.commit()
                         await db.refresh(seg)
+                        from app.services.moderation_service import schedule_segment_moderation
+                        schedule_segment_moderation(
+                            meeting_id=meeting_uuid,
+                            segment_id=seg.id,
+                            sequence_no=next_seq,
+                            speaker_id=seg.speaker_id,
+                            speaker_name=speaker_name,
+                            text=text,
+                            language=source_lang,
+                        )
                         await route_segment_for_participants(meeting_obj, seg, db)
 
                     await manager.broadcast_to_meeting(meeting_id, {
@@ -208,6 +263,9 @@ async def meeting_ws_handler(websocket: WebSocket, meeting_id: str):
                         "end_time": now.isoformat(),
                         "is_final": True,
                     })
+                    import asyncio
+                    from app.api import _maybe_broadcast_suggestions
+                    asyncio.create_task(_maybe_broadcast_suggestions(meeting_uuid))
 
             elif msg_type in ("audio_playback_started", "audio_playback_completed"):
                 await manager.send_personal(websocket, {
@@ -291,6 +349,15 @@ async def meeting_ws_handler(websocket: WebSocket, meeting_id: str):
                             or "en"
                         )
 
+                        from app.models import ActionItem
+                        ai_items_res = await db.execute(
+                            select(ActionItem).where(ActionItem.meeting_id == meeting_uuid).order_by(ActionItem.created_at)
+                        )
+                        action_dicts = [
+                            {"title": a.title, "owner": a.owner, "due_date": a.due_date, "status": a.status}
+                            for a in ai_items_res.scalars().all()
+                        ]
+
                         ai_resp = await ask_ai_chat(
                             question,
                             seg_dicts,
@@ -298,6 +365,9 @@ async def meeting_ws_handler(websocket: WebSocket, meeting_id: str):
                             historical_context=historical_context,
                             meeting_title=meeting_obj.title,
                             response_language=resp_lang,
+                            user_identity=f"{u_obj.name} ({u_obj.email})" if u_obj else None,
+                            stored_action_items=action_dicts,
+                            mode=msg.get("mode", "meeting"),
                         )
 
                         user_msg = MeetingChatMessage(

@@ -25,9 +25,14 @@ from app.mcp_client.workflows import (
 )
 from app.mcp_server.security import encrypt_credentials, generate_mcp_token, record_mcp_audit
 from app.models import ActionItem, AuditEvent, MCPApiToken, MCPApprovalRequest, MCPExternalServer, User
+from app.services.rate_limiter import rate_limit_dependency
 from app.utils.security import require_developer_or_admin
 
-mcp_router = APIRouter(prefix="/api/mcp", tags=["mcp"])
+mcp_router = APIRouter(
+    prefix="/api/mcp",
+    tags=["mcp"],
+    dependencies=[Depends(rate_limit_dependency("mcp_api", "RATE_LIMIT_MCP", tier="api", key_by="user"))],
+)
 
 
 # ---- Pydantic Schemas ----
@@ -243,7 +248,10 @@ async def add_external_server(
     return {"id": str(srv.id), "name": srv.name, "provider": srv.provider, "status": srv.status}
 
 
-@mcp_router.post("/servers/{server_id}/connect")
+@mcp_router.post(
+    "/servers/{server_id}/connect",
+    dependencies=[Depends(rate_limit_dependency("mcp_sensitive", "RATE_LIMIT_MCP_SENSITIVE", tier="api", key_by="user"))],
+)
 async def connect_external_server(
     server_id: uuid.UUID,
     current_user: User = Depends(require_developer_or_admin),
@@ -333,7 +341,10 @@ async def list_approvals(
     ]
 
 
-@mcp_router.post("/approvals/{approval_id}/approve")
+@mcp_router.post(
+    "/approvals/{approval_id}/approve",
+    dependencies=[Depends(rate_limit_dependency("mcp_sensitive", "RATE_LIMIT_MCP_SENSITIVE", tier="api", key_by="user"))],
+)
 async def approve_write_action(
     approval_id: uuid.UUID,
     current_user: User = Depends(require_developer_or_admin),
@@ -425,7 +436,10 @@ async def reject_write_action(
 
 
 # ---- 5. Meeting Intelligence Workflows ----
-@mcp_router.post("/workflows/search")
+@mcp_router.post(
+    "/workflows/search",
+    dependencies=[Depends(rate_limit_dependency("mcp_sensitive", "RATE_LIMIT_MCP_SENSITIVE", tier="api", key_by="user"))],
+)
 async def run_search_workflow(
     data: WorkflowSearchRequest,
     current_user: User = Depends(require_developer_or_admin),
@@ -434,7 +448,10 @@ async def run_search_workflow(
     return await workflow_search_across_meetings(data.query, current_user.id, db)
 
 
-@mcp_router.post("/workflows/pre-meeting")
+@mcp_router.post(
+    "/workflows/pre-meeting",
+    dependencies=[Depends(rate_limit_dependency("mcp_sensitive", "RATE_LIMIT_MCP_SENSITIVE", tier="api", key_by="user"))],
+)
 async def run_pre_meeting_workflow(
     data: WorkflowPreMeetingRequest,
     current_user: User = Depends(require_developer_or_admin),
@@ -443,7 +460,10 @@ async def run_pre_meeting_workflow(
     return await workflow_pre_meeting_brief(data.topic, current_user.id, db)
 
 
-@mcp_router.post("/workflows/post-meeting/{meeting_id}")
+@mcp_router.post(
+    "/workflows/post-meeting/{meeting_id}",
+    dependencies=[Depends(rate_limit_dependency("mcp_sensitive", "RATE_LIMIT_MCP_SENSITIVE", tier="api", key_by="user"))],
+)
 async def run_post_meeting_workflow(
     meeting_id: uuid.UUID,
     target_server_id: Optional[uuid.UUID] = None,
