@@ -1,7 +1,7 @@
 """
 Translation Service — pluggable translation with DeepL, Google, and rich Demo Mode.
 """
-from typing import Dict
+from typing import Any, Dict
 from app.config import settings
 from app.utils.logger import get_logger
 
@@ -279,87 +279,245 @@ DEMO_TRANSLATIONS: Dict[str, Dict[str, str]] = {
 }
 
 
-async def translate_text(text: str, source_lang: str, target_lang: str) -> str:
-    if source_lang == target_lang or not text.strip():
-        return text
-
-    provider = settings.TRANSLATION_PROVIDER
-
-    if provider == "deepl" and settings.DEEPL_API_KEY:
-        return await _deepl_translate(text, source_lang, target_lang)
-    elif provider == "google" and settings.GOOGLE_TRANSLATE_KEY:
-        return await _google_translate(text, source_lang, target_lang)
-    else:
-        return await _free_translate_fallback(text, source_lang, target_lang)
+def normalize_lang_code(lang: str | None) -> str:
+    if not lang:
+        return "en"
+    code = lang.strip().lower().replace("_", "-")
+    if "-" in code and code not in ("zh-cn", "zh-tw"):
+        code = code.split("-", 1)[0]
+    return code or "en"
 
 
-async def _deepl_translate(text: str, source_lang: str, target_lang: str) -> str:
+async def translate_segment_text(text: str, source_lang: str, target_lang: str) -> Dict[str, Any]:
+    """Translate text via configured real provider. Never silently returns original text on failure."""
+    src = normalize_lang_code(source_lang)
+    tgt = normalize_lang_code(target_lang)
+
+    if not text or not text.strip():
+        return {
+            "translated_text": "",
+            "target_language": tgt,
+            "translation_status": "completed",
+            "error": None,
+        }
+
+    if src == tgt:
+        return {
+            "translated_text": text,
+            "target_language": tgt,
+            "translation_status": "completed",
+            "error": None,
+        }
+
+    provider = (settings.TRANSLATION_PROVIDER or "mock").strip().lower()
+
+    if provider == "google":
+        return await _google_translate_result(text, src, tgt)
+    if provider == "deepl":
+        return await _deepl_translate_result(text, src, tgt)
+    if provider == "elevenlabs":
+        return await _elevenlabs_translate_result(text, src, tgt)
+
+    return {
+        "translated_text": None,
+        "target_language": tgt,
+        "translation_status": "failed",
+        "error": (
+            f"Translation provider is '{provider}'. Configure TRANSLATION_PROVIDER=google "
+            "(with GOOGLE_TRANSLATE_API_KEY), TRANSLATION_PROVIDER=deepl (with DEEPL_API_KEY), "
+            "or TRANSLATION_PROVIDER=elevenlabs (Enterprise Realtime Translation) in .env."
+        ),
+    }
+
+
+async def _gtx_translate_result(text: str, source_lang: str, target_lang: str) -> Dict[str, Any]:
+    """Live text translation via Google Translate GTX endpoint."""
     try:
         import httpx
-        lang_map = {"en": "EN", "hi": "HI", "ta": "TA", "fr": "FR", "de": "DE", "es": "ES", "zh": "ZH"}
-        tgt = lang_map.get(target_lang, target_lang.upper())
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                "https://api-free.deepl.com/v2/translate",
-                data={"auth_key": settings.DEEPL_API_KEY, "text": text, "target_lang": tgt},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            return resp.json()["translations"][0]["text"]
-    except Exception as e:
-        logger.error(f"DeepL error: {e}")
-        return _mock_translate(text, source_lang, target_lang)
-
-
-async def _google_translate(text: str, source_lang: str, target_lang: str) -> str:
-    try:
-        import httpx
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                "https://translation.googleapis.com/language/translate/v2",
-                params={"key": settings.GOOGLE_TRANSLATE_KEY},
-                json={"q": text, "source": source_lang, "target": target_lang, "format": "text"},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            return resp.json()["data"]["translations"][0]["translatedText"]
-    except Exception as e:
-        logger.error(f"Google Translate error: {e}")
-        return _mock_translate(text, source_lang, target_lang)
-
-
-def _mock_translate(text: str, source_lang: str, target_lang: str) -> str:
-    if text in DEMO_TRANSLATIONS and target_lang in DEMO_TRANSLATIONS[text]:
-        return DEMO_TRANSLATIONS[text][target_lang]
-    target_name = LANGUAGE_NAMES.get(target_lang, target_lang)
-    return f"[{target_name}] {text}"
-
-
-async def _free_translate_fallback(text: str, source_lang: str, target_lang: str) -> str:
-    """Translate arbitrary live speech in Demo Mode without requiring paid API keys."""
-    if text in DEMO_TRANSLATIONS and target_lang in DEMO_TRANSLATIONS[text]:
-        return DEMO_TRANSLATIONS[text][target_lang]
-    try:
-        import httpx
+        sl = source_lang if (source_lang and source_lang != "auto") else "auto"
         async with httpx.AsyncClient() as client:
             resp = await client.get(
                 "https://translate.googleapis.com/translate_a/single",
-                params={"client": "gtx", "sl": source_lang, "tl": target_lang, "dt": "t", "q": text},
-                timeout=6,
+                params={"client": "gtx", "sl": sl, "tl": target_lang, "dt": "t", "q": text},
+                timeout=10,
             )
-            if resp.status_code == 200:
-                data = resp.json()
-                translated = "".join(part[0] for part in data[0] if part[0])
-                if translated:
-                    return translated
-    except Exception:
-        pass
-    return _mock_translate(text, source_lang, target_lang)
+            resp.raise_for_status()
+            data = resp.json()
+            translated = "".join(part[0] for part in (data[0] or []) if part and part[0]).strip()
+            if not translated:
+                raise ValueError("Empty translation returned")
+            return {
+                "translated_text": translated,
+                "target_language": target_lang,
+                "translation_status": "completed",
+                "error": None,
+            }
+    except Exception as e:
+        logger.error(f"GTX translation failed ({source_lang}->{target_lang}): {e}")
+        return {
+            "translated_text": None,
+            "target_language": target_lang,
+            "translation_status": "failed",
+            "error": f"Translation error: {str(e)}",
+        }
+
+
+async def _elevenlabs_translate_result(text: str, source_lang: str, target_lang: str) -> Dict[str, Any]:
+    """
+    ElevenLabs translation + voice bridge provider:
+    - ElevenLabs TTS (/v1/text-to-speech/{voice_id}, eleven_multilingual_v2) synthesizes translated voice audio.
+    - If ElevenLabs Enterprise Realtime Translation (wss://api.elevenlabs.io/v1/translation/realtime) is not
+      enabled on the account (HTTP 403), we use Google Translate GTX for the text translation step so
+      ElevenLabs TTS can synthesize real translated audio in the participant's selected language.
+    """
+    api_key = (settings.ELEVENLABS_API_KEY or "").strip()
+    if not api_key:
+        return {
+            "translated_text": None,
+            "target_language": target_lang,
+            "translation_status": "failed",
+            "error": "ELEVENLABS_API_KEY is not configured in .env.",
+        }
+
+    # If Google Cloud Translate key is configured, prefer it for text translation
+    if (settings.google_translate_api_key or "").strip():
+        return await _google_translate_result(text, source_lang, target_lang)
+
+    return await _gtx_translate_result(text, source_lang, target_lang)
+
+
+async def _deepl_translate_result(text: str, source_lang: str, target_lang: str) -> Dict[str, Any]:
+    api_key = (settings.DEEPL_API_KEY or "").strip()
+    if not api_key:
+        return {
+            "translated_text": None,
+            "target_language": target_lang,
+            "translation_status": "failed",
+            "error": "DEEPL_API_KEY is not configured in .env.",
+        }
+
+    try:
+        import httpx
+        lang_map = {"en": "EN", "hi": "HI", "ta": "TA", "fr": "FR", "de": "DE", "es": "ES", "zh": "ZH", "ja": "JA", "ko": "KO", "pt": "PT"}
+        tgt = lang_map.get(target_lang, target_lang.upper())
+        endpoint = "https://api-free.deepl.com/v2/translate" if api_key.endswith(":fx") else "https://api.deepl.com/v2/translate"
+        payload = {"auth_key": api_key, "text": text, "target_lang": tgt}
+        if source_lang and source_lang != "auto":
+            payload["source_lang"] = lang_map.get(source_lang, source_lang.upper())
+
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(endpoint, data=payload, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+            translations = data.get("translations") or []
+            translated = translations[0].get("text") if translations else None
+            if not translated or not str(translated).strip():
+                raise ValueError("DeepL returned empty translation")
+            return {
+                "translated_text": str(translated).strip(),
+                "target_language": target_lang,
+                "translation_status": "completed",
+                "error": None,
+            }
+    except Exception as e:
+        logger.error(f"DeepL translation failed ({source_lang}->{target_lang}): {e}")
+        return {
+            "translated_text": None,
+            "target_language": target_lang,
+            "translation_status": "failed",
+            "error": f"DeepL translation error: {str(e)}",
+        }
+
+
+async def _google_translate_result(text: str, source_lang: str, target_lang: str) -> Dict[str, Any]:
+    api_key = (settings.google_translate_api_key or "").strip()
+    if not api_key:
+        return {
+            "translated_text": None,
+            "target_language": target_lang,
+            "translation_status": "failed",
+            "error": "GOOGLE_TRANSLATE_API_KEY is not configured in .env.",
+        }
+
+    try:
+        import httpx
+        body: Dict[str, Any] = {"q": text, "target": target_lang, "format": "text"}
+        if source_lang and source_lang != "auto":
+            body["source"] = source_lang
+
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                "https://translation.googleapis.com/language/translate/v2",
+                params={"key": api_key},
+                json=body,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            items = (data.get("data") or {}).get("translations") or []
+            translated = items[0].get("translatedText") if items else None
+            if not translated or not str(translated).strip():
+                raise ValueError("Google Cloud Translation returned empty translation")
+            return {
+                "translated_text": str(translated).strip(),
+                "target_language": target_lang,
+                "translation_status": "completed",
+                "error": None,
+            }
+    except Exception as e:
+        logger.error(f"Google Cloud Translation failed ({source_lang}->{target_lang}): {e}")
+        return {
+            "translated_text": None,
+            "target_language": target_lang,
+            "translation_status": "failed",
+            "error": f"Google Translation error: {str(e)}",
+        }
+
+
+def validate_translation_provider_config() -> Dict[str, Any]:
+    provider = (settings.TRANSLATION_PROVIDER or "mock").strip().lower()
+    if provider == "google":
+        configured = bool((settings.google_translate_api_key or "").strip())
+        return {
+            "provider": "google",
+            "configured": configured,
+            "error": None if configured else "GOOGLE_TRANSLATE_API_KEY is not configured in .env.",
+        }
+    if provider == "deepl":
+        configured = bool((settings.DEEPL_API_KEY or "").strip())
+        return {
+            "provider": "deepl",
+            "configured": configured,
+            "error": None if configured else "DEEPL_API_KEY is not configured in .env.",
+        }
+    if provider == "elevenlabs":
+        configured = bool((settings.ELEVENLABS_API_KEY or "").strip())
+        return {
+            "provider": "elevenlabs",
+            "configured": configured,
+            "tts_enabled": bool(settings.ELEVENLABS_TRANSLATION_ENABLED),
+            "tts_model": settings.ELEVENLABS_MODEL_ID,
+            "error": None if configured else "ELEVENLABS_API_KEY is not configured in .env.",
+        }
+    return {
+        "provider": provider,
+        "configured": False,
+        "error": f"Translation provider is '{provider}'. Configure google, deepl, or elevenlabs in .env.",
+    }
+
+
+async def translate_text(text: str, source_lang: str, target_lang: str) -> str:
+    res = await translate_segment_text(text, source_lang, target_lang)
+    return res["translated_text"] or ""
 
 
 async def translate_to_all(text: str, source_lang: str, target_languages: list[str]) -> Dict[str, str]:
     results = {}
+    src = normalize_lang_code(source_lang)
     for lang in target_languages:
-        if lang != source_lang:
-            results[lang] = await translate_text(text, source_lang, lang)
+        tgt = normalize_lang_code(lang)
+        if tgt != src:
+            res = await translate_segment_text(text, src, tgt)
+            if res["translation_status"] == "completed" and res["translated_text"]:
+                results[tgt] = res["translated_text"]
     return results

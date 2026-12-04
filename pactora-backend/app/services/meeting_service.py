@@ -37,6 +37,15 @@ class MeetingService:
                 detail="Unsupported meeting URL. Supported: Zoom, Google Meet, Teams, or mock://",
             )
 
+        from app.models import User
+        user_res = await db.execute(select(User).where(User.id == host_id))
+        host_user = user_res.scalar_one_or_none()
+        target_lang = (
+            data.target_language
+            or (host_user.preferred_language if host_user else None)
+            or "en"
+        )
+
         meeting = Meeting(
             provider=provider,
             meeting_url=data.meeting_url,
@@ -44,6 +53,7 @@ class MeetingService:
             host_user_id=host_id,
             status="pending",
             consent_status="pending",
+            target_language=target_lang,
         )
         db.add(meeting)
         await db.flush()

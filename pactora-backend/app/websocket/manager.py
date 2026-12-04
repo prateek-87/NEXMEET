@@ -61,6 +61,28 @@ class ConnectionManager:
     def get_meeting_user_count(self, meeting_id: str) -> int:
         return len(self.active_connections.get(meeting_id, set()))
 
+    def get_meeting_user_ids(self, meeting_id: str) -> list[str]:
+        connections = self.active_connections.get(meeting_id, set()).copy()
+        return list({
+            self.connection_meta[ws]["user_id"]
+            for ws in connections
+            if ws in self.connection_meta and self.connection_meta[ws].get("user_id")
+        })
+
+    async def send_to_user_in_meeting(self, meeting_id: str, user_id: str, data: dict):
+        connections = self.active_connections.get(meeting_id, set()).copy()
+        dead = []
+        payload = json.dumps(data, default=str)
+        for ws in connections:
+            meta = self.connection_meta.get(ws, {})
+            if str(meta.get("user_id")) == str(user_id):
+                try:
+                    await ws.send_text(payload)
+                except Exception:
+                    dead.append(ws)
+        for ws in dead:
+            self.disconnect(ws)
+
     def get_meta(self, websocket: WebSocket) -> dict:
         return self.connection_meta.get(websocket, {})
 
