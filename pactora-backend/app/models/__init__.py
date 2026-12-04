@@ -193,13 +193,28 @@ class ActionItem(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     meeting_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("meetings.id"), nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     owner: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    assigned_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    assignee_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True, index=True)
     due_date: Mapped[str | None] = mapped_column(String(50), nullable=True)
-    status: Mapped[str] = mapped_column(String(50), default="open")
+    priority: Mapped[str] = mapped_column(String(20), default="medium")  # low | medium | high | urgent
+    status: Mapped[str] = mapped_column(String(50), default="open")  # open | in_progress | completed
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     source_segment_ids: Mapped[list] = mapped_column(JSON, default=[])
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     meeting: Mapped["Meeting"] = relationship("Meeting", back_populates="action_items")
+
+
+class TaskPersonalNote(Base):
+    __tablename__ = "task_personal_notes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("action_items.id"), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+    content: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class MoM(Base):

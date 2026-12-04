@@ -1162,17 +1162,27 @@ async def chat(
         for a in ai_res.scalars().all()
     ]
 
-    response = await ask_ai_chat(
-        data.question,
-        seg_dicts,
-        history=history,
-        historical_context=historical_context,
-        meeting_title=meeting.title,
-        response_language=resp_lang,
-        user_identity=f"{current_user.name} ({current_user.email})",
-        stored_action_items=action_dicts,
-        mode=data.mode,
+    from app.services.task_flowchart_service import handle_chatbot_task_command
+    task_cmd_response = await handle_chatbot_task_command(
+        question=data.question,
+        user=current_user,
+        meeting_id=meeting_id,
+        db=db,
     )
+    if task_cmd_response is not None:
+        response = task_cmd_response
+    else:
+        response = await ask_ai_chat(
+            data.question,
+            seg_dicts,
+            history=history,
+            historical_context=historical_context,
+            meeting_title=meeting.title,
+            response_language=resp_lang,
+            user_identity=f"{current_user.name} ({current_user.email})",
+            stored_action_items=action_dicts,
+            mode=data.mode,
+        )
 
     user_msg = MeetingChatMessage(
         meeting_id=meeting_id,
@@ -1313,6 +1323,24 @@ async def list_action_items(
     return list(result.scalars().all())
 
 
+@action_router.get("/tasks/my-flowchart")
+async def get_my_task_flowchart(
+    meeting_id: Optional[uuid.UUID] = None,
+    filter: str = "all",
+    last_meeting: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.task_flowchart_service import get_user_task_flowchart
+    return await get_user_task_flowchart(
+        user=current_user,
+        db=db,
+        meeting_id=meeting_id,
+        status_filter=filter,
+        last_meeting_only=last_meeting,
+    )
+
+
 @action_router.patch("/action-items/{item_id}", response_model=ActionItemOut)
 async def update_action_item(
     item_id: uuid.UUID,
@@ -1320,16 +1348,90 @@ async def update_action_item(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    from app.services.task_flowchart_service import (
+        VALID_TASK_STATUSES,
+        is_user_authorized_for_task,
+        normalize_task_status,
+    )
     result = await db.execute(select(ActionItem).where(ActionItem.id == item_id))
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Action item not found")
 
-    for field, value in data.model_dump(exclude_none=True).items():
+    m_res = await db.execute(select(Meeting).where(Meeting.id == item.meeting_id))
+    meeting = m_res.scalar_one_or_none()
+    if not is_user_authorized_for_task(item, meeting, current_user):
+        raise HTTPException(status_code=403, detail="Not authorized to update this task")
+
+    updates = data.model_dump(exclude_none=True)
+    # Preserve original assignment/ownership unless explicitly changed by host/admin
+    if "status" in updates:
+        norm = normalize_task_status(updates["status"])
+        if norm not in VALID_TASK_STATUSES:
+            raise HTTPException(status_code=400, detail="Invalid task status")
+        item.status = norm
+        item.completed_at = datetime.utcnow() if norm == "completed" else None
+        del updates["status"]
+
+    if "priority" in updates:
+        p = str(updates["priority"]).lower()
+        if p not in ("low", "medium", "high", "urgent"):
+            raise HTTPException(status_code=400, detail="Invalid priority")
+        item.priority = p
+        del updates["priority"]
+
+    for field, value in updates.items():
+        if field in ("owner",) and item.owner and current_user.role != "admin" and (not meeting or meeting.host_user_id != current_user.id):
+            continue
         setattr(item, field, value)
+
     await db.commit()
     await db.refresh(item)
     return item
+
+
+@action_router.put("/action-items/{item_id}/notes")
+async def upsert_task_personal_note(
+    item_id: uuid.UUID,
+    payload: dict,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.models import TaskPersonalNote
+    from app.services.task_flowchart_service import is_user_authorized_for_task
+
+    result = await db.execute(select(ActionItem).where(ActionItem.id == item_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Action item not found")
+
+    m_res = await db.execute(select(Meeting).where(Meeting.id == item.meeting_id))
+    meeting = m_res.scalar_one_or_none()
+    if not is_user_authorized_for_task(item, meeting, current_user):
+        raise HTTPException(status_code=403, detail="Not authorized to access notes for this task")
+
+    content = str(payload.get("content", ""))
+    n_res = await db.execute(
+        select(TaskPersonalNote).where(
+            TaskPersonalNote.task_id == item_id,
+            TaskPersonalNote.user_id == current_user.id,
+        )
+    )
+    note_obj = n_res.scalar_one_or_none()
+    if not note_obj:
+        note_obj = TaskPersonalNote(task_id=item_id, user_id=current_user.id, content=content)
+        db.add(note_obj)
+    else:
+        note_obj.content = content
+        note_obj.updated_at = datetime.utcnow()
+
+    await db.commit()
+    await db.refresh(note_obj)
+    return {
+        "task_id": str(item_id),
+        "content": note_obj.content,
+        "updated_at": note_obj.updated_at.isoformat() if note_obj.updated_at else None,
+    }
 
 
 # ============================================================

@@ -168,9 +168,13 @@ async def sync_recording_from_recall(meeting: Meeting, db: AsyncSession) -> Meet
     recordings = bot_data.get("recordings") or []
 
     if not recordings:
-        rec.status = map_lifecycle_to_recording_status(meeting.lifecycle_state, latest_code)
-        if rec.status == "recording" and not rec.started_at:
-            rec.started_at = datetime.utcnow()
+        if latest_code in ("done", "call_ended") or meeting.lifecycle_state == "COMPLETED":
+            rec.status = "not_started"
+            rec.error_message = "No video recording captured (bot was not admitted or meeting ended before recording started)."
+        else:
+            rec.status = map_lifecycle_to_recording_status(meeting.lifecycle_state, latest_code)
+            if rec.status == "recording" and not rec.started_at:
+                rec.started_at = datetime.utcnow()
         await db.commit()
         await db.refresh(rec)
         return rec

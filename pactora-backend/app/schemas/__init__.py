@@ -415,10 +415,16 @@ class MoMUpdate(BaseModel):
 # ---- Action Item Schemas ----
 class ActionItemOut(BaseModel):
     id: uuid.UUID
+    meeting_id: Optional[uuid.UUID] = None
     title: str
+    description: Optional[str] = None
     owner: Optional[str]
+    assigned_by: Optional[str] = None
+    assignee_user_id: Optional[uuid.UUID] = None
     due_date: Optional[str]
+    priority: str = "medium"
     status: str
+    completed_at: Optional[datetime] = None
     source_segment_ids: List[str]
     created_at: datetime
 
@@ -453,6 +459,8 @@ class MeetingRecordingOut(BaseModel):
 
 class ActionItemUpdate(BaseModel):
     title: Optional[str] = None
+    description: Optional[str] = None
     owner: Optional[str] = None
     due_date: Optional[str] = None
+    priority: Optional[str] = None
     status: Optional[str] = None

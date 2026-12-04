@@ -17,9 +17,10 @@ from sqlalchemy import desc, asc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.models import AuditEvent, Meeting, MeetingRecording, TranscriptSegment, User
+from app.models import AgentSession, AuditEvent, Meeting, MeetingRecording, TranscriptSegment, User
 from app.services.meeting_service import MeetingService
 from app.services.recording_service import (
+    _download_mp4_from_url,
     get_or_create_recording,
     serialize_recording,
     sync_recording_from_recall,
@@ -60,10 +61,45 @@ async def list_recordings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    # Auto-discover & sync any meetings with real Recall.ai bots that haven't finished downloading yet
+    try:
+        agent_meetings_res = await db.execute(
+            select(Meeting, AgentSession)
+            .join(AgentSession, AgentSession.meeting_id == Meeting.id)
+            .where(
+                Meeting.host_user_id == current_user.id,
+                Meeting.provider != "mock",
+                AgentSession.provider_bot_id.isnot(None),
+            )
+        )
+        for m_obj, a_obj in agent_meetings_res.all():
+            bot_id = (a_obj.provider_bot_id or "").strip()
+            if not bot_id or bot_id.startswith("bot_"):
+                continue
+            existing_rec_res = await db.execute(
+                select(MeetingRecording).where(MeetingRecording.meeting_id == m_obj.id)
+            )
+            existing_rec = existing_rec_res.scalar_one_or_none()
+            needs_sync = (
+                existing_rec is None
+                or existing_rec.status in ("not_started", "starting", "recording", "processing")
+                or (existing_rec.status == "completed" and (not existing_rec.file_path or not os.path.exists(existing_rec.file_path)))
+            )
+            if needs_sync:
+                try:
+                    await sync_recording_from_recall(m_obj, db)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
     stmt = (
         select(MeetingRecording, Meeting)
         .join(Meeting, MeetingRecording.meeting_id == Meeting.id)
-        .where(MeetingRecording.host_user_id == current_user.id)
+        .where(
+            MeetingRecording.host_user_id == current_user.id,
+            Meeting.host_user_id == current_user.id,
+        )
     )
     if status and status != "all":
         stmt = stmt.where(MeetingRecording.status == status)
@@ -137,6 +173,7 @@ async def get_recording_detail(
         .where(
             MeetingRecording.id == recording_id,
             MeetingRecording.host_user_id == current_user.id,
+            Meeting.host_user_id == current_user.id,
         )
     )
     row = res.first()
@@ -144,7 +181,14 @@ async def get_recording_detail(
         raise HTTPException(status_code=404, detail="Recording not found")
     rec, meeting = row
 
-    if rec.status in ("processing", "recording", "starting") and meeting.provider != "mock":
+    if (
+        meeting.provider != "mock"
+        and (
+            rec.status in ("not_started", "processing", "recording", "starting")
+            or not rec.file_path
+            or not os.path.exists(rec.file_path)
+        )
+    ):
         rec = await sync_recording_from_recall(meeting, db)
 
     seg_res = await db.execute(
@@ -202,8 +246,16 @@ async def stream_recording(
 
     if not rec.file_path or not os.path.exists(rec.file_path):
         if rec.provider_download_url:
-            return RedirectResponse(url=rec.provider_download_url)
-        raise HTTPException(status_code=404, detail="Recording file is not available yet")
+            try:
+                path, size_bytes = await _download_mp4_from_url(rec.provider_download_url, rec.meeting_id)
+                rec.file_path = path
+                rec.file_size_bytes = size_bytes
+                rec.status = "completed"
+                await db.commit()
+            except Exception:
+                raise HTTPException(status_code=404, detail="Recording file is not available yet")
+        else:
+            raise HTTPException(status_code=404, detail="Recording file is not available yet")
 
     db.add(AuditEvent(
         actor_id=uuid.UUID(uid),
@@ -266,6 +318,7 @@ async def download_recording(
         .where(
             MeetingRecording.id == recording_id,
             MeetingRecording.host_user_id == current_user.id,
+            Meeting.host_user_id == current_user.id,
         )
     )
     row = res.first()
