@@ -76,11 +76,15 @@ class UserUpdate(BaseModel):
 class MeetingCreate(BaseModel):
     meeting_url: str
     title: Optional[str] = "Untitled Meeting"
+    source_language: Optional[str] = "auto"
+    transcription_language: Optional[str] = "auto"
     target_language: Optional[str] = None
 
 
 class MeetingLanguageUpdate(BaseModel):
     target_language: str
+    source_language: Optional[str] = None
+    transcription_language: Optional[str] = None
 
 
 class MeetingOut(BaseModel):
@@ -94,7 +98,10 @@ class MeetingOut(BaseModel):
     lifecycle_state: str = "CREATED"
     failure_reason: Optional[str] = None
     consent_status: str
+    source_language: str = "auto"
+    transcription_language: str = "auto"
     target_language: str = "en"
+    transcript_finalized: bool = False
     start_time: Optional[datetime]
     end_time: Optional[datetime]
     created_at: datetime

@@ -48,7 +48,10 @@ async def create_tables():
             migrations = [
                 ("meetings", "lifecycle_state", "VARCHAR(50) DEFAULT 'CREATED'"),
                 ("meetings", "failure_reason", "TEXT"),
+                ("meetings", "source_language", "VARCHAR(16) DEFAULT 'auto'"),
+                ("meetings", "transcription_language", "VARCHAR(16) DEFAULT 'auto'"),
                 ("meetings", "target_language", "VARCHAR(16) DEFAULT 'en'"),
+                ("meetings", "transcript_finalized", "BOOLEAN DEFAULT 0"),
                 ("agent_sessions", "provider_bot_id", "VARCHAR(255)"),
                 ("agent_sessions", "last_error", "TEXT"),
                 ("transcript_segments", "language_detected", "VARCHAR(20)"),

@@ -81,7 +81,12 @@ def validate_real_provider_config() -> Optional[Dict[str, Any]]:
     return None
 
 
-async def dispatch_cloud_bot(meeting_id: str, meeting_url: str, provider: str) -> Dict[str, Any]:
+async def dispatch_cloud_bot(
+    meeting_id: str,
+    meeting_url: str,
+    provider: str,
+    transcription_language: str = "auto",
+) -> Dict[str, Any]:
     """
     Dispatch a cloud bot to join a meeting URL.
     - provider == 'mock': explicit Demo Mode (dev only).
@@ -94,21 +99,53 @@ async def dispatch_cloud_bot(meeting_id: str, meeting_url: str, provider: str) -
     if config_error:
         return config_error
 
-    return await _dispatch_recall_bot(meeting_id, meeting_url)
+    return await _dispatch_recall_bot(meeting_id, meeting_url, transcription_language=transcription_language)
 
 
-async def _dispatch_recall_bot(meeting_id: str, meeting_url: str) -> Dict[str, Any]:
+def validate_stt_language_support(stt_provider: str, language_code: str) -> Dict[str, Any]:
+    """Validate whether the configured STT provider supports the requested language (never silently falls back to 'en')."""
+    lang = (language_code or "auto").split("-")[0].lower().strip()
+    recallai_streaming_supported = {
+        "auto", "en", "hi", "es", "fr", "de", "ar", "ja", "ta", "te", "ml", "kn", "bn", "mr", "gu", "pa",
+    }
+    deepgram_supported = {
+        "auto", "en", "hi", "es", "fr", "de", "ja", "ta",
+    }
+    if stt_provider == "deepgram":
+        supported = lang in deepgram_supported
+        return {
+            "supported": supported,
+            "provider": "deepgram",
+            "language": lang,
+            "reason": None if supported else f"Deepgram streaming does not support '{lang}'; use recallai_streaming or auto.",
+        }
+    supported = lang in recallai_streaming_supported
+    return {
+        "supported": supported,
+        "provider": "recallai_streaming",
+        "language": lang,
+        "reason": None if supported else f"STT provider does not support '{lang}'.",
+    }
+
+
+async def _dispatch_recall_bot(
+    meeting_id: str,
+    meeting_url: str,
+    transcription_language: str = "auto",
+) -> Dict[str, Any]:
     base_url = f"https://{settings.RECALL_REGION}.recall.ai/api/v1/bot/"
     webhook_url = f"{settings.PUBLIC_WEBHOOK_BASE_URL.rstrip('/')}/api/meetings/{meeting_id}/webhooks/recall"
 
+    stt_lang = (transcription_language or "auto").split("-")[0].lower().strip() or "auto"
     transcript_provider: Dict[str, Any]
     if settings.STT_PROVIDER == "deepgram":
-        transcript_provider = {"deepgram_streaming": {}}
+        dg_cfg: Dict[str, Any] = {"detect_language": True} if stt_lang == "auto" else {"language": stt_lang}
+        transcript_provider = {"deepgram_streaming": dg_cfg}
     else:
         transcript_provider = {
             "recallai_streaming": {
-                "mode": "prioritize_low_latency",
-                "language_code": "en",
+                "mode": "prioritize_low_latency" if stt_lang == "en" else "prioritize_accuracy",
+                "language_code": stt_lang,
             }
         }
 
@@ -127,7 +164,13 @@ async def _dispatch_recall_bot(meeting_id: str, meeting_url: str) -> Dict[str, A
                 {
                     "type": "webhook",
                     "url": webhook_url,
-                    "events": ["transcript.data", "transcript.partial_data"],
+                    "events": [
+                        "transcript.data",
+                        "transcript.partial_data",
+                        "participant_events.join",
+                        "participant_events.leave",
+                        "participant_events.update",
+                    ],
                 }
             ],
         },
@@ -188,6 +231,52 @@ async def get_recall_bot_status(bot_id: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+async def fetch_recall_final_transcript(bot_id: str) -> List[Dict[str, Any]]:
+    """Fetch finalized transcript utterances from Recall.ai media_shortcuts.transcript."""
+    bot_data = await get_recall_bot_status(bot_id)
+    if not bot_data:
+        return []
+    recs = bot_data.get("recordings") or []
+    if not recs:
+        return []
+    tr_data = ((recs[-1].get("media_shortcuts") or {}).get("transcript") or {}).get("data") or {}
+    dl_url = tr_data.get("download_url")
+    if not dl_url:
+        return []
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
+            resp = await client.get(dl_url)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, list) else []
+    except Exception as e:
+        logger.warning(f"Recall final transcript fetch error ({bot_id}): {e}")
+    return []
+
+
+async def fetch_recall_participants(bot_id: str) -> List[Dict[str, Any]]:
+    """Fetch participant list from Recall.ai media_shortcuts.participant_events when available."""
+    bot_data = await get_recall_bot_status(bot_id)
+    if not bot_data:
+        return []
+    recs = bot_data.get("recordings") or []
+    if not recs:
+        return []
+    pe_data = ((recs[-1].get("media_shortcuts") or {}).get("participant_events") or {}).get("data") or {}
+    dl_url = pe_data.get("participants_download_url")
+    if not dl_url:
+        return []
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+            resp = await client.get(dl_url)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, list) else []
+    except Exception as e:
+        logger.warning(f"Recall participants fetch error ({bot_id}): {e}")
+    return []
+
+
 async def leave_recall_bot(bot_id: str) -> bool:
     if not settings.RECALL_API_KEY or not bot_id:
         return False
@@ -197,7 +286,7 @@ async def leave_recall_bot(bot_id: str) -> bool:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Token {settings.RECALL_API_KEY}"},
-                timeout=10,
+                timeout=5,
             )
             return resp.status_code < 400
     except Exception as e:

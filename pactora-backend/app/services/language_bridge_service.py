@@ -154,16 +154,15 @@ async def route_segment_for_participants(
                 "status": "failed",
             })
 
-    # Synthesize ElevenLabs TTS once per distinct needed audio language (skip if same as source language)
+    # Synthesize TTS once per distinct needed audio language (including same-language playback when requested)
     audio_results: Dict[str, Dict[str, Any]] = {}
     for aud_lang in sorted(needed_audio_langs):
-        if aud_lang == src_lang:
-            continue
         tr_res = lang_results.get(aud_lang)
-        if not tr_res or tr_res.get("translation_status") != "completed" or not tr_res.get("translated_text"):
+        tts_text = seg.source_text if aud_lang == src_lang else (tr_res.get("translated_text") if tr_res else None)
+        if not tts_text or (aud_lang != src_lang and (not tr_res or tr_res.get("translation_status") != "completed")):
             continue
         tts_res = await synthesize_translated_audio(
-            text=tr_res["translated_text"],
+            text=tts_text,
             target_lang=aud_lang,
             segment_id=str(seg.id),
             meeting_id=meeting_id_str,

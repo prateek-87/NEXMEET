@@ -51,7 +51,10 @@ class Meeting(Base):
     lifecycle_state: Mapped[str] = mapped_column(String(50), default="CREATED")
     failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     consent_status: Mapped[str] = mapped_column(String(50), default="pending")  # pending | granted | denied
+    source_language: Mapped[str] = mapped_column(String(16), default="auto")
+    transcription_language: Mapped[str] = mapped_column(String(16), default="auto")
     target_language: Mapped[str] = mapped_column(String(16), default="en")
+    transcript_finalized: Mapped[bool] = mapped_column(Boolean, default=False)
     start_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     end_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -215,6 +218,20 @@ class TaskPersonalNote(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
     content: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class MeetingParticipant(Base):
+    __tablename__ = "meeting_participants"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    meeting_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("meetings.id"), nullable=False, index=True)
+    provider_participant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    participant_name: Mapped[str] = mapped_column(String(255), default="Anonymous Participant")
+    is_bot: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_present: Mapped[bool] = mapped_column(Boolean, default=True)
+    joined_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    left_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class MoM(Base):
